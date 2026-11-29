@@ -1,6 +1,14 @@
 import { pgPool } from '../../../config/database.js';
 import { logger } from '../../../shared/middleware/logger.js';
 
+export interface CleanupResult {
+  deletedTicks: number;
+  deletedCandles: number;
+  deletedSessions: number;
+  deletedOutbox: number;
+  deletedIdempotencyKeys: number;
+}
+
 export class TickRetentionJob {
   private timer: NodeJS.Timeout | null = null;
   private isRunning = false;
@@ -8,13 +16,13 @@ export class TickRetentionJob {
   constructor(private readonly intervalMs: number = 60 * 60 * 1000) {} // Default 1 hour
 
   async start(): Promise<void> {
-    logger.info('Tick Retention Job starting...', { intervalMs: this.intervalMs });
+    logger.info('Database Retention & Cleanup Job starting...', { intervalMs: this.intervalMs });
     await this.runCleanup();
     this.timer = setInterval(async () => {
       try {
         await this.runCleanup();
       } catch (err: any) {
-        logger.error('Error running tick retention job', { error: err.message });
+        logger.error('Error running database retention job', { error: err.message });
       }
     }, this.intervalMs);
     this.timer.unref?.();
@@ -25,11 +33,19 @@ export class TickRetentionJob {
       clearInterval(this.timer);
       this.timer = null;
     }
-    logger.info('Tick Retention Job stopped');
+    logger.info('Database Retention & Cleanup Job stopped');
   }
 
-  async runCleanup(): Promise<{ deletedTicks: number; deletedCandles: number }> {
-    if (this.isRunning) return { deletedTicks: 0, deletedCandles: 0 };
+  async runCleanup(): Promise<CleanupResult> {
+    if (this.isRunning) {
+      return {
+        deletedTicks: 0,
+        deletedCandles: 0,
+        deletedSessions: 0,
+        deletedOutbox: 0,
+        deletedIdempotencyKeys: 0,
+      };
+    }
     this.isRunning = true;
 
     try {
@@ -49,6 +65,7 @@ export class TickRetentionJob {
       USING expired
       WHERE ticks.id = expired.id
     `;
+
       const candleQuery = `
       WITH expired AS (
         SELECT id
@@ -63,7 +80,46 @@ export class TickRetentionJob {
       WHERE candles.id = expired.id
     `;
 
-      const deleteInBatches = async (query: string, retention: number): Promise<number> => {
+      const sessionQuery = `
+      WITH expired AS (
+        SELECT id
+        FROM app_auth.sessions
+        WHERE expires_at < NOW()
+        LIMIT 5000
+        FOR UPDATE SKIP LOCKED
+      )
+      DELETE FROM app_auth.sessions AS sessions
+      USING expired
+      WHERE sessions.id = expired.id
+    `;
+
+      const outboxQuery = `
+      WITH expired AS (
+        SELECT id
+        FROM events.event_outbox
+        WHERE published = TRUE AND created_at < NOW() - INTERVAL '7 days'
+        LIMIT 5000
+        FOR UPDATE SKIP LOCKED
+      )
+      DELETE FROM events.event_outbox AS outbox
+      USING expired
+      WHERE outbox.id = expired.id
+    `;
+
+      const idempotencyQuery = `
+      WITH expired AS (
+        SELECT id
+        FROM payments.idempotency_keys
+        WHERE created_at < NOW() - INTERVAL '7 days'
+        LIMIT 5000
+        FOR UPDATE SKIP LOCKED
+      )
+      DELETE FROM payments.idempotency_keys AS keys
+      USING expired
+      WHERE keys.id = expired.id
+    `;
+
+      const deleteInBatches = async (query: string, params: any[] = []): Promise<number> => {
         let totalDeleted = 0;
         let batchDeleted: number;
 
@@ -73,7 +129,7 @@ export class TickRetentionJob {
             await client.query('BEGIN');
             await client.query("SET LOCAL statement_timeout = '30s'");
             await client.query("SET LOCAL lock_timeout = '5s'");
-            const result = await client.query(query, [retention]);
+            const result = await client.query(query, params);
             batchDeleted = result.rowCount ?? 0;
             await client.query('COMMIT');
           } catch (error) {
@@ -99,17 +155,29 @@ export class TickRetentionJob {
         return totalDeleted;
       };
 
-      const deletedTicks = await deleteInBatches(tickQuery, tickRetentionHours);
-      const deletedCandles = await deleteInBatches(candleQuery, candleRetentionDays);
+      const deletedTicks = await deleteInBatches(tickQuery, [tickRetentionHours]);
+      const deletedCandles = await deleteInBatches(candleQuery, [candleRetentionDays]);
+      const deletedSessions = await deleteInBatches(sessionQuery, []);
+      const deletedOutbox = await deleteInBatches(outboxQuery, []);
+      const deletedIdempotencyKeys = await deleteInBatches(idempotencyQuery, []);
 
-      logger.info('TickRetentionJob completed cleanup', {
+      logger.info('Database retention job completed multi-table cleanup', {
         deletedTicks,
         deletedCandles,
+        deletedSessions,
+        deletedOutbox,
+        deletedIdempotencyKeys,
         tickRetentionHours,
         candleRetentionDays,
       });
 
-      return { deletedTicks, deletedCandles };
+      return {
+        deletedTicks,
+        deletedCandles,
+        deletedSessions,
+        deletedOutbox,
+        deletedIdempotencyKeys,
+      };
     } finally {
       this.isRunning = false;
     }
@@ -117,3 +185,4 @@ export class TickRetentionJob {
 }
 
 export const tickRetentionJob = new TickRetentionJob();
+

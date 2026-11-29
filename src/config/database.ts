@@ -44,6 +44,11 @@ export const pgPool = new Pool({
   connectionTimeoutMillis: 10000,
 });
 
+// Handle errors on idle clients to prevent uncaught process crashes
+pgPool.on('error', (err) => {
+  console.error('Unexpected error on idle PostgreSQL pool client:', err);
+});
+
 // Health check function
 export async function checkDatabaseConnection(): Promise<boolean> {
   try {
